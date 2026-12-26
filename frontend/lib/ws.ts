@@ -2,7 +2,7 @@ import { api, WS_BASE } from "./api";
 import type { AIStreamUpdate, GameEvent, GameView } from "./types";
 
 export interface WsCallbacks {
-  onEvents: (events: GameEvent[]) => void;
+  onEvents: (events: GameEvent[], synced: boolean) => void;
   onView: (view: GameView) => void;
   onStream: (update: AIStreamUpdate) => void;
   onError: (message: string) => void;
@@ -35,6 +35,7 @@ export class GameClient {
     this.closed = false;
     try {
       const { token } = await api<{ token: string }>("/auth/ws-token");
+      if (this.closed) return;
       this.token = token;
       this.open();
     } catch {
@@ -91,14 +92,14 @@ export class GameClient {
       const ev = msg.event as GameEvent;
       if (ev.seq > this.lastSeq) {
         this.lastSeq = ev.seq;
-        this.cb.onEvents([ev]);
+        this.cb.onEvents([ev], false);
       }
     } else if (msg.type === "sync_events") {
       const events = (msg.events || []) as GameEvent[];
       const fresh = events.filter((e) => e.seq > this.lastSeq);
       if (fresh.length) {
         this.lastSeq = Math.max(...fresh.map((e) => e.seq));
-        this.cb.onEvents(fresh);
+        this.cb.onEvents(fresh, true);
       }
     } else if (msg.type === "view") {
       this.cb.onView(msg.view as GameView);

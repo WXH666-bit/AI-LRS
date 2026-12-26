@@ -1,6 +1,6 @@
 "use client";
 
-import StatusBadge from "@/components/ui/StatusBadge";
+import { Portrait, RoleArt, WolfMark } from "@/components/Art";
 import { roleLabel } from "@/lib/formatEvent";
 import type { GameView, LegalAction, LegalTarget } from "@/lib/types";
 
@@ -22,21 +22,20 @@ export default function ActionDock({ view, me, myTurn, speech, onSpeechChange, c
   const isWolf = me?.role === "wolf";
   const wolfChat = actions.find((action) => action.type === "wolf_chat");
 
+  const speaker = view.game.acting_seats.length === 1 ? view.game.acting_seats[0] : null;
   return (
-    <div className="panel-elevated overflow-hidden">
-      <div className="border-b border-white/10 bg-gradient-to-br from-gold/10 to-transparent p-5 sm:p-6">
-        <div className="eyebrow mb-2">YOUR VERDICT</div>
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="font-serif text-2xl font-semibold text-bone">{me ? `我的座位 · ${me.seat}号` : "观战模式"}</h2>
-            <p className="mt-2 text-sm text-smoke">{myTurn ? "现在轮到你做出判断。" : "先听完牌桌上的证词。"}</p>
-          </div>
-          {me?.role && <StatusBadge tone={me.role === "wolf" ? "danger" : "success"}>{roleLabel(me.role)}</StatusBadge>}
+    <div className="action-dock">
+      <div className="identity">
+        {me?.role ? <RoleArt role={me.role}/> : speaker ? <Portrait seat={speaker}/> : <WolfMark/>}
+        <div>
+          <div className="eyebrow mb-2">{me ? "YOUR MASK" : "SPECTATOR"}</div>
+          <h2>{me ? me.seat+" 号 · "+roleLabel(me.role) : "观战席"}</h2>
+          <p>{view.game.status==="paused"?"已暂停":myTurn?"轮到你行动":speaker?speaker+" 号行动中":view.players.filter(p=>p.alive).length+" / "+view.players.length+" 人存活"}</p>
         </div>
       </div>
-
-      <div className="space-y-4 p-5 sm:p-6">
-        {me && !me.alive && <div className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-3 text-sm text-smoke">你已出局，可以继续观看公开信息。</div>}
+      <div className="space-y-4 p-4">
+        {isWolf && view.private?.wolves?.length>0 && <div className="text-sm text-purple-200">狼队席位　{view.private.wolves.join("、")} 号</div>}
+        {me && !me.alive && !myTurn && <div className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-3 text-sm text-smoke">你已出局，可以继续观看公开信息。</div>}
         {me?.controller_type === "trustee" && <div className="rounded-xl border border-gold/25 bg-gold/5 px-3.5 py-3 text-sm leading-6 text-[#e7bd68]">当前为 AI 托管（连续超时），下一轮行动可夺回控制权。</div>}
 
         {me?.role === "seer" && view.private?.checks?.length > 0 && (
@@ -48,8 +47,13 @@ export default function ActionDock({ view, me, myTurn, speech, onSpeechChange, c
         {me?.role === "witch" && <div className="rounded-xl border border-white/10 bg-ink-900/80 p-3 text-xs text-smoke"><div>解药：{view.private.save_used ? "已用" : "未用"}</div><div className="mt-1">毒药：{view.private.poison_used ? "已用" : "未用"}</div></div>}
         {me?.role === "guard" && view.private.last_target && <div className="rounded-xl border border-white/10 bg-ink-900/80 p-3 text-xs leading-5 text-smoke">上一晚守护：{view.private.last_target}号（今晚不能重复守护）</div>}
 
-        {actions.length === 0 && <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-sm text-smoke">{myTurn ? "轮到你了，等待操作加载…" : "等待其他玩家…"}</div>}
+        {actions.length === 0 && me && <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-sm text-smoke">{view.game.status === "paused" ? "对局已暂停" : myTurn ? "轮到你了，等待操作加载…" : "等待其他玩家…"}</div>}
 
+        {!me && <div className="watch-slate">
+          <div><span>第 {view.game.game_id} 场</span><b>{view.game.board_size} 人局</b></div>
+          <div><span>进度</span><b>{view.game.status==="paused"?"已暂停":view.game.phase_label}</b></div>
+          <div><span>警长</span><b>{view.game.sheriff_seat?view.game.sheriff_seat+" 号":"无"}</b></div>
+        </div>}
         {actions.length > 0 && (
           <div className="space-y-5">
             {actions.map((action) => (
@@ -75,8 +79,8 @@ export default function ActionDock({ view, me, myTurn, speech, onSpeechChange, c
                 {action.type === "sheriff_action" && action.action === "transfer" && <div><div className="mb-2 text-xs font-semibold text-smoke">移交警徽给：</div><div className="flex flex-wrap gap-2">{targets.map((target: LegalTarget) => <button key={target.seat} className="btn-ghost px-3 py-2 text-xs" disabled={busy} onClick={() => submit(action, target.seat)}>{target.label}</button>)}</div><button className="btn-subtle mt-2 w-full text-xs text-[#ef8f87]" disabled={busy} onClick={() => submit({ ...action, action: "destroy" })}>撕毁警徽</button></div>}
 
                 {action.type === "wolf_explode" && <button className="btn-danger w-full" disabled={busy} onClick={() => submit(action)}>💥 {action.label}</button>}
-                {action.type === "wolf_chat" && <div className="space-y-2.5"><div className="text-xs font-semibold text-[#c9b6e4]">狼队私聊</div><input className="input" placeholder="给狼队友的私聊消息…" value={chatText} onChange={(event) => onChatTextChange(event.target.value)} maxLength={500} /><button className="btn-ghost w-full text-[#c9b6e4]" disabled={busy || !chatText.trim()} onClick={() => submit(action)}>发送到狼队频道</button></div>}
-                {action.type === "pass" && action.label !== "跳过" && action.label !== "弃权" && action.label !== "不使用" && <button className="btn-subtle w-full text-smoke" disabled={busy} onClick={() => submit(action)}>{action.label}</button>}
+                {action.type === "wolf_chat" && <div className="space-y-2.5"><div className="text-xs font-semibold text-[#c9b6e4]">狼队私聊</div><input className="input" placeholder="给狼队友的私聊消息…" value={chatText} onChange={(event) => onChatTextChange(event.target.value)} maxLength={240} /><button className="btn-ghost w-full text-[#c9b6e4]" disabled={busy || !chatText.trim()} onClick={() => submit(action)}>发送到狼队频道</button></div>}
+                {action.type === "pass" && (action.label !== "跳过" || wolfChat) && action.label !== "弃权" && (action.label !== "不使用" || actions.length === 1) && <button className="btn-subtle w-full text-smoke" disabled={busy} onClick={() => submit(action)}>{action.label}</button>}
               </div>
             ))}
           </div>

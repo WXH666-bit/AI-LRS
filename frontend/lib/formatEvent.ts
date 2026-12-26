@@ -32,6 +32,8 @@ export interface DisplayLine {
   text: string;
   kind: "phase" | "public" | "wolf" | "private" | "death" | "system" | "me";
   seq: number;
+  seat?: number;
+  speech?: string;
 }
 
 const DEATH_MODES: Record<string, string> = {
@@ -51,15 +53,18 @@ export function formatEvent(ev: GameEvent): DisplayLine | null {
       return { text: `游戏开始（${P.board_size}人局）`, kind: "system", seq };
     case "phase_change": {
       const label = PHASE_LABELS[P.phase] || P.phase;
-      const prefix = P.phase === "night" ? `第 ${P.night} 夜` : `第 ${P.day} 天`;
+      const prefix = P.phase === "night" ? `第 ${P.night} 夜` : `第 ${Math.max(P.day, P.night)} 天`;
       return { text: `—— ${prefix} · ${label} ——`, kind: "phase", seq };
     }
     case "role_assign":
       return { text: `${actor}号身份：${ROLE_LABELS[P.role] || P.role}`, kind: "private", seq };
+    case "election_speech":
+    case "election_pk_speech":
+    case "lynch_pk_speech":
     case "speech":
       return P.skipped
         ? { text: `${actor}号（跳过发言）`, kind: "public", seq }
-        : { text: `【${actor}号】${P.text}`, kind: "public", seq };
+        : { text: `【${actor}号】${P.text}`, kind: "public", seq, seat: actor ?? undefined, speech: P.text };
     case "last_words":
       return P.skipped
         ? { text: `${actor}号遗言（跳过）`, kind: "public", seq }
@@ -81,7 +86,7 @@ export function formatEvent(ev: GameEvent): DisplayLine | null {
         ? { text: `警长PK票：${actor}号 → ${P.target}号`, kind: "public", seq }
         : { text: `${actor}号选择弃权`, kind: "public", seq };
     case "wolf_chat":
-      return { text: `【狼队】${actor}号：${P.text || ""}`, kind: "wolf", seq };
+      return { text: `【狼队】${actor}号：${P.text || ""}`, kind: "wolf", seq, seat: actor ?? undefined, speech: P.text };
     case "wolf_vote":
       return P.target
         ? { text: `${actor}号狼选择击杀 ${P.target}号`, kind: "wolf", seq }
@@ -133,12 +138,38 @@ export function formatEvent(ev: GameEvent): DisplayLine | null {
     case "seat_control":
       return { text: `${actor}号转为${P.controller_type === "human" ? "人类接管" : "AI托管"}`, kind: "system", seq };
     case "game_over": {
+      if (!P.winner) return { text: `游戏结束（${P.reason || "对局已结束"}）`, kind: "system", seq };
       const winner = P.winner === "good" ? "好人阵营" : "狼人阵营";
       return { text: `🏁 游戏结束：${winner}获胜（${P.reason || ""}）`, kind: "system", seq };
     }
     default:
       return null;
   }
+}
+
+// The server also emits phase_change when the next speaker takes the floor.
+export function appendEvents(previous: DisplayLine[], incoming: GameEvent[]): DisplayLine[] {
+  const known = new Set(previous.map(line => line.seq));
+  const lines = previous.slice();
+  let phase = "";
+  for (let i = previous.length - 1; i >= 0; i--) {
+    if (previous[i].kind === "phase") {
+      phase = previous[i].text;
+      break;
+    }
+  }
+  for (const event of incoming) {
+    if (known.has(event.seq)) continue;
+    const line = formatEvent(event);
+    if (!line) continue;
+    if (line.kind === "phase") {
+      if (line.text === phase) continue;
+      phase = line.text;
+    }
+    known.add(event.seq);
+    lines.push(line);
+  }
+  return lines;
 }
 
 export { DEATH_MODES };

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { Portrait } from "@/components/Art";
 import Header from "@/components/Header";
 import EmptyState from "@/components/ui/EmptyState";
 import Panel from "@/components/ui/Panel";
@@ -69,11 +70,10 @@ export default function AdminPersonasPage() {
         <div className="mb-8">
           <div className="eyebrow mb-3">CONTROL ROOM · PERSONAS</div>
           <h1 className="font-serif text-4xl font-semibold tracking-tight text-bone">AI 人格档案</h1>
-          <p className="mt-3 max-w-2xl text-sm leading-7 text-smoke">给每个 AI 一套可辨认的性格。风格不是装饰，它会改变牌桌上的判断方式。</p>
         </div>
 
         <form onSubmit={save} className="panel mb-10 overflow-hidden">
-          <div className="border-b border-white/10 bg-gradient-to-r from-gold/10 to-transparent px-5 py-5 sm:px-7">
+          <div className="control-heading px-5 py-5 sm:px-7">
             <div className="eyebrow mb-2">{editingId ? `EDIT PERSONA #${editingId}` : "NEW PERSONA"}</div>
             <h2 className="font-serif text-2xl font-semibold text-bone">{editingId ? "编辑人格" : "创建人格"}</h2>
           </div>
@@ -93,7 +93,7 @@ export default function AdminPersonasPage() {
                   </div>
                 </div>
                 <div className="rounded-xl border border-gold/20 bg-gold/5 p-4 text-sm leading-6 text-smoke">
-                  <span className="text-[#e7bd68]">提示：</span> 高攻击性会更主动地质疑、施压和带动投票；低攻击性更倾向于观察和保留意见。
+                  攻击性越高，越主动质疑其他玩家、带动投票。
                 </div>
               </div>
             </section>
@@ -139,7 +139,7 @@ export default function AdminPersonasPage() {
               <Panel key={persona.id} className="group p-5 transition-colors hover:border-gold/30 sm:p-6">
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex min-w-0 items-center gap-3">
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-gold/20 bg-gold/10 font-serif text-xl text-gold">{persona.name.slice(0, 1)}</div>
+                    <div className="w-14 shrink-0 -rotate-3 border-2 border-bone"><Portrait seat={(persona.id - 1) % 12 + 1} /></div>
                     <div className="min-w-0"><h3 className="truncate font-serif text-xl font-semibold text-bone">{persona.name}</h3><p className="mt-1 text-xs text-smoke">人格档案 #{String(persona.id).padStart(2, "0")}</p></div>
                   </div>
                   <StatusBadge tone={persona.aggression >= 4 ? "danger" : persona.aggression <= 2 ? "muted" : "gold"}>攻击性 {persona.aggression}/5</StatusBadge>

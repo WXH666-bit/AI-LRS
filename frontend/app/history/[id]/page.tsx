@@ -3,11 +3,13 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import { Portrait } from "@/components/Art";
+import EventEntry from "@/components/game/EventEntry";
 import Header from "@/components/Header";
 import Panel from "@/components/ui/Panel";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { api } from "@/lib/api";
-import { formatEvent, roleLabel, type DisplayLine } from "@/lib/formatEvent";
+import { appendEvents, roleLabel } from "@/lib/formatEvent";
 import RoleRoster from "@/components/game/RoleRoster";
 import type { GameEvent, RoleSetupItem } from "@/lib/types";
 import { useUser } from "@/lib/useUser";
@@ -24,44 +26,37 @@ interface ReplayData {
   role_setup: RoleSetupItem[];
   roles: Record<number, string>;
   events: GameEvent[];
+  model_stats: { model: string; turns: number; parsed: number; avg_ms: number }[];
 }
-
-const eventClasses: Record<DisplayLine["kind"], string> = {
-  phase: "border-gold/25 bg-gold/5 text-[#e7bd68] text-center font-semibold",
-  public: "border-white/8 bg-white/[0.02] text-bone",
-  wolf: "border-[#9b78c5]/25 bg-[#9b78c5]/5 text-[#c9b6e4]",
-  private: "border-sage/25 bg-sage/5 text-[#9bd3c6]",
-  death: "border-cinnabar/25 bg-cinnabar/5 text-[#ef8f87]",
-  system: "border-sky-300/20 bg-sky-300/5 text-sky-200",
-  me: "border-gold/25 bg-gold/5 text-[#e7bd68]",
-};
 
 export default function ReplayPage() {
   const { user, loading } = useUser();
   const params = useParams<{ id: string }>();
   const [data, setData] = useState<ReplayData | null>(null);
+  const [error, setError] = useState("");
   const [shown, setShown] = useState(50);
 
   useEffect(() => {
     if (!user) return;
-    api<ReplayData>(`/games/${params.id}/replay`).then(setData).catch(() => {});
+    setError("");
+    setData(null);
+    api<ReplayData>(`/games/${params.id}/replay`).then(setData).catch((err) => setError(err.message || "无法加载回放"));
   }, [user, params.id]);
 
-  const lines = useMemo(() => {
-    if (!data) return [];
-    return data.events
-      .map((event) => {
-        const line = formatEvent(event);
-        return line ? { ...line, raw: event } : null;
-      })
-      .filter((line): line is DisplayLine & { raw: GameEvent } => line !== null)
-      .filter((line, index, array) => !(line.kind === "phase" && index > 0 && array[index - 1].kind === "phase" && array[index - 1].text === line.text));
-  }, [data]);
+  const lines = useMemo(() => appendEvents([], data?.events ?? []), [data]);
 
   const roles = useMemo(() => Object.entries(data?.roles || {}).sort((a, b) => Number(a[0]) - Number(b[0])), [data]);
 
   if (loading || !user) return <div className="min-h-screen" />;
-  if (!data) return <div className="min-h-screen"><Header user={user} /></div>;
+  if (!data) return (
+    <div className="min-h-screen">
+      <Header user={user} />
+      <main className="mx-auto max-w-6xl p-8 text-smoke">
+        {error || "正在读取回放…"}
+        {error && <Link className="btn-ghost ml-4" href="/history">返回历史</Link>}
+      </main>
+    </div>
+  );
 
   const winnerTone = data.game.winner === "wolf" ? "danger" : data.game.winner === "good" ? "success" : "muted";
 
@@ -85,19 +80,37 @@ export default function ReplayPage() {
 
         <RoleRoster items={data.role_setup} />
 
-        <div className="grid gap-6 xl:grid-cols-[280px_minmax(0,1fr)]">
-          <Panel className="h-fit p-5 sm:p-6" title={<><div className="eyebrow mb-2">IDENTITIES</div><h2 className="font-serif text-xl font-semibold text-bone">身份揭晓</h2></>}>
-            <div className="mt-5 grid grid-cols-2 gap-2">
-              {roles.map(([seat, role]) => (
-                <div key={seat} className="rounded-xl border border-white/10 bg-ink-900/65 px-3 py-3">
-                  <div className="font-mono text-[10px] text-gold">{String(seat).padStart(2, "0")} 号</div>
-                  <div className={`mt-2 text-sm font-medium ${role === "wolf" ? "text-[#ef8f87]" : "text-[#9bd3c6]"}`}>{roleLabel(role)}</div>
+        <div className="mt-4 grid grid-cols-1 gap-6 xl:grid-cols-[300px_minmax(0,1fr)]">
+          <aside className="space-y-4">
+            <Panel className="h-fit p-5 sm:p-6" title={<><div className="eyebrow mb-2">IDENTITIES</div><h2 className="font-serif text-xl font-semibold text-bone">身份揭晓</h2></>}>
+              <div className="mt-5 grid grid-cols-3 gap-2 sm:grid-cols-6 xl:grid-cols-2">
+                {roles.map(([seat, role]) => (
+                  <div key={seat} className="case-seat">
+                    <Portrait seat={Number(seat)} />
+                    <b>{seat.padStart(2, "0")}</b>
+                    <span className={role === "wolf" ? "bg-red-700" : "bg-black"}>{roleLabel(role)}</span>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+            {data.model_stats?.length > 0 && (
+              <Panel className="p-5 sm:p-6" title={<h2 className="font-serif text-xl font-semibold text-bone">模型表现</h2>}>
+                <div className="mt-4 divide-y divide-white/10">
+                  {data.model_stats.map((stat) => (
+                    <div key={stat.model} className="py-3 text-sm first:pt-0 last:pb-0">
+                      <div className="break-all font-medium text-bone">{stat.model}</div>
+                      <div className="mt-2 flex justify-between gap-2 text-xs tabular-nums text-smoke">
+                        <span>解析成功 {stat.parsed}/{stat.turns}</span>
+                        <span>平均 {(stat.avg_ms / 1000).toFixed(2)} 秒</span>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          </Panel>
+              </Panel>
+            )}
+          </aside>
 
-          <Panel className="overflow-hidden">
+          <Panel className="h-fit overflow-hidden">
             <div className="border-b border-white/10 px-5 py-4 sm:px-6">
               <div className="eyebrow mb-2">EVIDENCE TIMELINE</div>
               <div className="flex items-end justify-between gap-3">
@@ -107,9 +120,7 @@ export default function ReplayPage() {
             </div>
             <div className="max-h-[65vh] space-y-2 overflow-y-auto p-4 sm:p-6">
               {lines.slice(0, shown).map((line) => (
-                <div key={line.seq} className={`rounded-xl border px-3.5 py-2.5 text-sm leading-6 ${eventClasses[line.kind]}`}>
-                  {line.text}
-                </div>
+                <EventEntry key={line.seq} event={line} />
               ))}
             </div>
             {lines.length > shown && (

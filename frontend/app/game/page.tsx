@@ -8,10 +8,10 @@ import EventEntry from "@/components/game/EventEntry";
 import PhaseRibbon from "@/components/game/PhaseRibbon";
 import RoleRoster from "@/components/game/RoleRoster";
 import SeatCard from "@/components/game/SeatCard";
-import Panel from "@/components/ui/Panel";
-import StatusBadge from "@/components/ui/StatusBadge";
+import { CutScene, VoteGraph, useShow } from "@/components/game/Show";
+import { Portrait, RoleArt } from "@/components/Art";
 import { api } from "@/lib/api";
-import { formatEvent, roleLabel, type DisplayLine } from "@/lib/formatEvent";
+import { appendEvents, roleLabel, type DisplayLine } from "@/lib/formatEvent";
 import type { AIStreamUpdate, GameView, LegalAction } from "@/lib/types";
 import { useUser } from "@/lib/useUser";
 import { GameClient } from "@/lib/ws";
@@ -19,6 +19,8 @@ import { GameClient } from "@/lib/ws";
 export default function GamePage() {
   const { user, loading } = useUser();
   const router = useRouter();
+  const show = useShow();
+  const follow = useRef(true);
   const [view, setView] = useState<GameView | null>(null);
   const [events, setEvents] = useState<DisplayLine[]>([]);
   const [streams, setStreams] = useState<Record<string, AIStreamUpdate>>({});
@@ -27,7 +29,8 @@ export default function GamePage() {
   const [speech, setSpeech] = useState("");
   const [chatText, setChatText] = useState("");
   const [tab, setTab] = useState<"public" | "wolf">("public");
-  const [, setNow] = useState(Date.now());
+  const [deadline, setDeadline] = useState(0);
+  const deadlineAt = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const clientRef = useRef<GameClient | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -35,7 +38,8 @@ export default function GamePage() {
   useEffect(() => {
     if (!user) return;
     const client = new GameClient({
-      onEvents: (incoming) => {
+      onEvents: (incoming, synced) => {
+        if (!synced) incoming.forEach(show.onEvent);
         setStreams((previous) => {
           const next = { ...previous };
           const speechKinds: Record<string, string> = {
@@ -55,18 +59,7 @@ export default function GamePage() {
           });
           return next;
         });
-        setEvents((previous) => {
-          const known = new Set(previous.map((event) => event.seq));
-          const fresh = incoming
-            .map((event) => formatEvent(event))
-            .filter((line): line is DisplayLine => line !== null && !known.has(line.seq));
-          const deduped: DisplayLine[] = [];
-          for (const line of fresh) {
-            const last = deduped.length ? deduped[deduped.length - 1] : previous[previous.length - 1];
-            if (!(line.kind === "phase" && last?.kind === "phase" && last.text === line.text)) deduped.push(line);
-          }
-          return [...previous, ...deduped];
-        });
+        setEvents(previous => appendEvents(previous, incoming));
       },
       onStream: (update) => setStreams((previous) => {
         const current = previous[update.stream_id];
@@ -80,7 +73,16 @@ export default function GamePage() {
           [update.stream_id]: { ...update, text: nextText },
         };
       }),
-      onView: (nextView) => setView(nextView),
+      onView: (nextView) => {
+        show.onView(nextView);
+        const { game } = nextView;
+        deadlineAt.current = game.status === "running" ? Date.now() + game.deadline * 1000 : null;
+        setDeadline(Math.ceil(game.deadline));
+        setStreams((previous) => Object.fromEntries(Object.entries(previous).filter(
+          ([, stream]) => game.status === "running" && stream.turn_token === game.turn_token
+        )));
+        setView(nextView);
+      },
       onError: (message) => {
         setToast(message);
         setTimeout(() => setToast(""), 3500);
@@ -94,16 +96,23 @@ export default function GamePage() {
     });
     clientRef.current = client;
     void client.connect();
-    const tick = setInterval(() => setNow(Date.now()), 1000);
+    const scrollToLatest = () => {
+      if (follow.current && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+    };
+    window.addEventListener("resize", scrollToLatest);
+    const tick = setInterval(() => {
+      if (deadlineAt.current !== null) setDeadline(Math.max(0, Math.ceil((deadlineAt.current - Date.now()) / 1000)));
+    }, 250);
     return () => {
+      window.removeEventListener("resize", scrollToLatest);
       clearInterval(tick);
       client.close();
     };
   }, [user, router]);
 
   useEffect(() => {
-    logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [events.length]);
+    if (follow.current && logRef.current) logRef.current.scrollTop=logRef.current.scrollHeight;
+  }, [events.length, streams, tab]);
 
   const wolfEvents = useMemo(() => events.filter((event) => event.kind === "wolf"), [events]);
   const publicEvents = useMemo(() => events.filter((event) => event.kind !== "wolf"), [events]);
@@ -124,9 +133,8 @@ export default function GamePage() {
   const game = view.game;
   const me = view.me;
   const isEnded = game.status === "ended";
-  const myTurn = me !== null && me.alive && game.acting_seats.includes(me.seat);
-  const deadline = Math.max(0, Math.ceil(game.deadline));
-  const canControl = game.is_all_ai && !isEnded;
+  const myTurn = me !== null && game.status === "running" && game.acting_seats.includes(me.seat);
+  const canControl = game.is_host && !isEnded;
 
   function send(type: string, payload?: Record<string, any>) {
     clientRef.current?.sendCommand(type, payload);
@@ -172,15 +180,17 @@ export default function GamePage() {
 
   const currentEvents = tab === "wolf" ? wolfEvents : publicEvents;
   const currentStreams = Object.values(streams).filter((stream) => (
-    tab === "wolf" ? stream.window_kind === "wolf_chat" : stream.window_kind !== "wolf_chat"
+    game.status === "running" && stream.turn_token === game.turn_token &&
+    (tab === "wolf" ? stream.window_kind === "wolf_chat" : stream.window_kind !== "wolf_chat")
   ));
 
   return (
-    <div className="min-h-screen">
+    <div className={"trial "+(game.phase==="night"&&!isEnded?"night":"day")}>
       <Header user={user} />
+      <CutScene cue={show.cue}/>
       {toast && <div role="alert" className="fixed left-1/2 top-24 z-50 -translate-x-1/2 rounded-xl border border-cinnabar/30 bg-ink-800 px-4 py-3 text-sm text-[#ef8f87] shadow-[0_18px_50px_rgb(0_0_0_/_30%)]">{toast}</div>}
 
-      <PhaseRibbon
+      {!isEnded && <PhaseRibbon
         game={game}
         connected={connected}
         myTurn={myTurn}
@@ -189,54 +199,57 @@ export default function GamePage() {
         onPause={canControl ? () => void control("/game/current/pause") : undefined}
         onResume={canControl ? () => void control("/game/current/resume") : undefined}
         onSpeedChange={canControl ? (speed) => void control("/game/current/speed", { speed }) : undefined}
-      />
-
-      <main className="mx-auto grid max-w-7xl gap-6 px-4 py-6 sm:px-6 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <div className="min-w-0 space-y-6">
-          <RoleRoster items={game.role_setup} revealed={user.role === "admin" && me === null} />
-          <Panel className="p-4 sm:p-5" title={<><div className="eyebrow mb-2">THE PLAYERS</div><h2 className="font-serif text-xl font-semibold text-bone">审判座位</h2></>}>
-            <div className="mt-1 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
-              {view.players.map((player) => <SeatCard key={player.seat} player={player} variant="game" acting={game.acting_seats.includes(player.seat)} isMe={me?.seat === player.seat} revealedRole={view.roles_revealed?.[player.seat]} sheriff={game.sheriff_seat === player.seat} />)}
-            </div>
-          </Panel>
-
-          <Panel className="flex min-h-[560px] flex-col overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 pt-3 sm:px-6">
-              <div className="flex items-center gap-1">
-                <button className={`focus-ring rounded-t-xl px-3 py-3 text-sm font-semibold transition-colors ${tab === "public" ? "border-b-2 border-gold text-bone" : "text-smoke hover:text-bone"}`} onClick={() => setTab("public")}>公开频道 <span className="ml-1 text-xs text-smoke">{publicEvents.length}</span></button>
-                {me?.role === "wolf" && <button className={`focus-ring rounded-t-xl px-3 py-3 text-sm font-semibold transition-colors ${tab === "wolf" ? "border-b-2 border-[#9b78c5] text-[#c9b6e4]" : "text-smoke hover:text-bone"}`} onClick={() => setTab("wolf")}>狼队频道 <span className="ml-1 text-xs text-smoke">{wolfEvents.length}</span></button>}
-              </div>
-              <span className="hidden text-xs text-smoke sm:inline">证词会按时间顺序出现</span>
-            </div>
-            <div ref={logRef} className="flex-1 space-y-2 overflow-y-auto p-4 sm:p-6">
-              {currentEvents.map((event, index) => <EventEntry key={event.seq} event={event} isLatest={index === currentEvents.length - 1} />)}
-              {currentStreams.map((stream) => <div key={stream.stream_id} aria-live="polite" className={`rounded-xl border px-4 py-3 text-sm ${tab === "wolf" ? "border-[#9b78c5]/30 bg-[#9b78c5]/10 text-[#d7c6eb]" : "border-gold/20 bg-gold/5 text-bone"}`}>
-                <div className="mb-1 text-[10px] uppercase tracking-[0.18em] text-smoke">{stream.status === "retry" ? "正在重试" : "正在生成"} · {stream.actor_seat}号</div>
-                <div>{stream.text || "模型正在组织内容…"}</div>
-              </div>)}
-              {currentEvents.length === 0 && currentStreams.length === 0 && <div className="flex min-h-[360px] items-center justify-center text-sm text-smoke">这一条频道暂时没有消息。</div>}
-            </div>
-          </Panel>
+      />}
+      <main className="court">
+        {isEnded && <section className={"verdict "+game.winner}>
+          <RoleArt role={game.winner==="wolf"?"wolf":"seer"}/>
+          <div>
+            <div className="eyebrow">CASE CLOSED &nbsp; // &nbsp; #{game.game_id}</div>
+            <h1 className="page-title">{game.winner==="wolf"?"狼人阵营获胜":game.winner==="good"?"好人阵营获胜":"对局结束"}</h1>
+            <p>{game.end_reason}</p>
+          </div>
+          <div className="flex gap-4 flex-wrap">
+            <button className="btn-primary" onClick={()=>router.push("/history/"+game.game_id)}>查看完整回放</button>
+            <button className="btn-ghost" onClick={()=>router.push("/")}>返回首页</button>
+          </div>
+        </section>}
+        <RoleRoster items={game.role_setup} revealed={!isEnded&&user.role==="admin"&&!me}/>
+        <div className={"seats court-seats size-"+game.board_size+(isEnded?" reveal":"")}>
+          {view.players.map(p=><SeatCard key={p.seat} player={p} variant="game"
+            acting={game.status==="running"&&game.acting_seats.includes(p.seat)} isMe={me?.seat===p.seat}
+            revealedRole={view.roles_revealed?.[p.seat]} sheriff={game.sheriff_seat===p.seat}/>)}
+          <VoteGraph votes={show.votes}/>
         </div>
-
-        <aside className="min-w-0">
-          {isEnded ? (
-            <Panel className="overflow-hidden">
-              <div className="border-b border-white/10 bg-gradient-to-br from-gold/10 to-transparent p-6 text-center">
-                <div className="eyebrow mb-3">CASE CLOSED</div>
-                <h2 className="font-serif text-3xl font-semibold text-bone">{game.winner === "good" ? "好人阵营获胜" : game.winner === "wolf" ? "狼人阵营获胜" : "对局已结束"}</h2>
-                <p className="mt-3 text-sm text-smoke">{game.end_reason}</p>
-              </div>
-              <div className="space-y-2 p-5">
-                {view.players.map((player) => <div key={player.seat} className="flex items-center justify-between rounded-xl border border-white/10 bg-ink-900/70 px-3 py-2.5 text-sm"><span className="truncate text-bone">{player.seat}号 {player.name}</span><span className={view.roles_revealed?.[player.seat] === "wolf" ? "text-[#ef8f87]" : "text-[#9bd3c6]"}>{view.roles_revealed?.[player.seat] ? roleLabel(view.roles_revealed[player.seat]) : "—"}</span></div>)}
-                <button className="btn-ghost mt-3 w-full" onClick={() => router.push(`/history/${game.game_id}`)}>查看完整回放</button>
-                <button className="btn-primary w-full" onClick={() => router.push("/")}>返回首页</button>
-              </div>
-            </Panel>
-          ) : (
-            <ActionDock view={view} me={me} myTurn={myTurn} speech={speech} onSpeechChange={setSpeech} chatText={chatText} onChatTextChange={setChatText} busy={busy} submit={submitAction} />
-          )}
-        </aside>
+        <div className="court-layout">
+          <section className="feed" data-channel={tab}>
+            <div className="feed-tabs">
+              <button aria-pressed={tab==="public"} onClick={()=>{follow.current=true;setTab("public")}}>对局记录 <i>{publicEvents.length}</i></button>
+              {me?.role==="wolf"&&<button aria-pressed={tab==="wolf"} onClick={()=>{follow.current=true;setTab("wolf")}}>狼队频道 <i>{wolfEvents.length}</i></button>}
+              <strong>{isEnded?"END":game.status==="paused"?"PAUSED":tab==="wolf"?"WOLF CHAT":"ON AIR"}</strong>
+            </div>
+            <div className="timeline" ref={logRef} onScroll={e=>{
+              const list=e.currentTarget;
+              follow.current=list.scrollHeight-list.scrollTop-list.clientHeight<60;
+            }}>
+              {currentEvents.map((event,i)=><EventEntry key={event.seq} event={event} isLatest={i===currentEvents.length-1}/>)}
+              {currentStreams.map(s=><div key={s.stream_id} className={"bubble latest stream "+tab} aria-live="polite">
+                <Portrait seat={s.actor_seat}/><div><strong>{s.actor_seat} 号 · {s.status==="retry"?"正在重试":"正在发言"}</strong>
+                <p>{s.text}<i/></p></div>
+              </div>)}
+              {!currentEvents.length&&!currentStreams.length&&<div className="log-event">暂无消息</div>}
+            </div>
+          </section>
+          {isEnded?<div className="action-dock p-5">
+            <div className="eyebrow mb-3">THE CAST</div>
+            {view.players.map(p=><div className="flex items-center gap-3 text-sm py-1 border-t border-white/10" key={p.seat}>
+              <div className="w-8"><Portrait seat={p.seat}/></div>
+              <span className="flex-1 truncate">{p.seat} 号 · {p.name}</span>
+              <b>{roleLabel(view.roles_revealed?.[p.seat]||"")}</b>
+            </div>)}
+          </div>:<aside className={myTurn?"my-turn":""}>
+            <ActionDock view={view} me={me} myTurn={myTurn} speech={speech} onSpeechChange={setSpeech} chatText={chatText} onChatTextChange={setChatText} busy={busy || !connected} submit={submitAction}/>
+          </aside>}
+        </div>
       </main>
     </div>
   );

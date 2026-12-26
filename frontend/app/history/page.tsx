@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { RoleArt, WolfMark } from "@/components/Art";
 import Header from "@/components/Header";
 import EmptyState from "@/components/ui/EmptyState";
 import Panel from "@/components/ui/Panel";
@@ -40,7 +41,6 @@ export default function HistoryPage() {
           <div>
             <div className="eyebrow mb-3">THE ARCHIVE</div>
             <h1 className="font-serif text-4xl font-semibold tracking-tight text-bone">历史对局</h1>
-            <p className="mt-2 text-sm text-smoke">每一场结束的对局，都会留下可回看的证词。</p>
           </div>
           <Link href="/create" className="btn-primary w-fit">创建新对局</Link>
         </div>
@@ -56,8 +56,12 @@ export default function HistoryPage() {
           <div className="space-y-3">
             {games.map((game) => (
               <Link key={game.id} href={`/history/${game.id}`} className="focus-ring block rounded-[18px]">
-                <Panel className="group p-5 transition-all duration-200 hover:-translate-y-0.5 hover:border-gold/35 hover:bg-ink-800 sm:p-6">
-                  <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-center">
+                <Panel className="archive-card group">
+                  <div className="archive-cover">
+                    {game.winner ? <RoleArt role={game.winner === "wolf" ? "wolf" : "seer"} /> : <WolfMark />}
+                    <b>#{String(game.id).padStart(2, "0")}</b>
+                  </div>
+                  <div className="flex flex-1 flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center sm:p-6">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-3">
                         <span className="font-serif text-xl font-semibold text-bone">{game.board_size} 人局</span>

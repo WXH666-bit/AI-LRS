@@ -12,6 +12,7 @@ export interface GameEvent {
 
 export interface AIStreamUpdate {
   stream_id: string;
+  turn_token: number;
   actor_seat: number;
   window_kind: string | null;
   text: string;
@@ -29,6 +30,7 @@ export interface PlayerInfo {
   role: string | null;
   persona_name?: string | null;
   model_config_id?: number | null;
+  persona_id?: number | null;
 }
 
 export interface MeInfo {
@@ -65,6 +67,8 @@ export interface GameInfo {
   election_stage: string | null;
   night_step: string | null;
   is_all_ai: boolean;
+  is_host: boolean;
+  turn_token: number;
 }
 
 export interface LegalAction {

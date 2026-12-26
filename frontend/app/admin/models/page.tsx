@@ -107,11 +107,10 @@ export default function AdminModelsPage() {
         <div className="mb-8">
           <div className="eyebrow mb-3">CONTROL ROOM · MODELS</div>
           <h1 className="font-serif text-4xl font-semibold tracking-tight text-bone">模型配置</h1>
-          <p className="mt-3 max-w-2xl text-sm leading-7 text-smoke">管理连接信息、生成参数和 AI 发言时的运行边界。测试连接只验证模型是否可达，不会开始一场对局。</p>
         </div>
 
         <form onSubmit={save} className="panel mb-8 overflow-hidden">
-          <div className="border-b border-white/10 bg-gradient-to-r from-gold/10 to-transparent px-5 py-5 sm:px-7">
+          <div className="control-heading px-5 py-5 sm:px-7">
             <div className="eyebrow mb-2">{editingId ? `EDIT MODEL #${editingId}` : "NEW MODEL"}</div>
             <h2 className="font-serif text-2xl font-semibold text-bone">{editingId ? "编辑模型" : "添加一个模型"}</h2>
           </div>

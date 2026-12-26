@@ -29,18 +29,22 @@ python run.py # 推荐：使用项目 .venv 一键启动后端 + 前端
 2. 「模型配置」页添加模型（OpenAI / Qwen / GLM / Claude 均可），可用「测试连接」验证。
 3. （可选）「AI 人格」页创建人格。
 4. 注册普通账号 → 创建对局 → 选板子（6/9/12 人）→ 房主添加 AI 或一键 AI 补齐 → 开始游戏。
-5. 全 AI 对局中，房主可以在观战栏暂停、调速（1x / 2x / 快进）。
+5. 房主可在真人混合局和全 AI 局暂停、继续和调速。暂停保留真人剩余行动时间。每组 AI 行动前的等待时间分别为 1.6 秒、0.8 秒和 0 秒，调速不改变真人时限和模型响应速度。
+6. 对局结束后，可在历史回放中查看完整事件及每个模型的 JSON 解析成功次数、记录回合数和平均耗时。统计按模型名汇总，耗时包括重试，解析成功不代表动作合法或策略正确。
 
 ## 模型接入示例
 
 | 服务 | 协议 | Base URL 示例 | 模型名示例 |
 | --- | --- | --- | --- |
 | OpenAI | openai_compatible | `https://api.openai.com/v1` | gpt-4o |
+| 商汤日日新 | openai_compatible | `https://token.sensenova.cn/v1` | sensenova-6.8-flash-lite |
 | DeepSeek | openai_compatible | `https://api.deepseek.com/v1` | deepseek-chat |
 | 豆包 (火山方舟) | openai_compatible | `https://ark.cn-beijing.volces.com/api/v3` | doubao-seed-1-6-250615（或你的推理接入点） |
 | 阿里云百炼 (Qwen) | openai_compatible | `https://dashscope.aliyuncs.com/compatible-mode/v1` | qwen-max |
 | 智谱 (GLM) | openai_compatible | `https://open.bigmodel.cn/api/paas/v4` | glm-4-plus |
 | Anthropic | anthropic_messages | `https://api.anthropic.com` | claude-sonnet-5 |
+
+商汤官方接口的 SenseNova 6 系列在对局和连接测试时关闭思考模式，避免短回合的输出额度在生成动作前用尽。请在模型配置页填写自己的 API Key。
 
 > 豆包提示：火山方舟的模型名需要填「推理接入点 ID」（形如 `ep-xxxxxxxx`）或带版本的模型名（如 `doubao-seed-1-6-250615`），请在火山方舟控制台确认后填入。
 
@@ -51,6 +55,8 @@ python run.py # 推荐：使用项目 .venv 一键启动后端 + 前端
 | `APP_SECRET_KEY` | 应用主加密密钥，用于加密模型 API Key，**必须修改** |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 首次启动自动创建的管理员（密码留空则用 admin/admin123） |
 | `HUMAN_ACTION_TIMEOUT` | 真人发言/行动限时（秒），默认 45 |
+
+旧版使用 `SECRET_KEY` 加密的模型配置仍可读取。若设置过该变量，请保留原值。新写入的 API Key 优先使用 `APP_SECRET_KEY` 加密，切换主密钥前请确认能够重新提供原有 API Key。
 
 ## 对局规则
 
@@ -87,6 +93,7 @@ AI_LRS/
 
 ```cmd
 cd backend
+..\.venv\Scripts\python -m pip install -r requirements-dev.txt
 ..\.venv\Scripts\python -m pytest tests/ -q
 ```
 

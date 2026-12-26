@@ -589,7 +589,9 @@ async def test_snapshot_recovery():
     assert rst.phase == phase
     assert rst.night == night
     assert rst.last_seq == last_seq
-    assert len(recovered.events) == len(post_snapshot_events)
+    # 恢复后重连和 AI 都需要快照之前的可见事件，仅后半段应用到状态。
+    assert [e["seq"] for e in recovered.events] == list(range(1, last_seq + 1))
+    assert [e["type"] for e in recovered.events] == [e["type"] for e in engine.events]
     # 恢复后的回合令牌必须大于历史最大 token（否则 AI 请求被幂等吞掉）
     assert rst.turn_token > 0
     # 恢复后继续驱动到结束
@@ -621,3 +623,155 @@ def _fake_send(conn):
             conn.received = []
         conn.received.append(data)
     return send
+
+
+async def test_live_clock_and_resume_keep_human_deadline():
+    import asyncio
+    import time
+    from app.services.hub import Hub
+
+    engine = await make_game(6)
+    hub = Hub()
+    hub.engine = engine
+    hub.broadcast_view = AsyncMock()
+    engine.hub = hub
+    async with engine.lock:
+        st = engine.state
+        st.phase = "day_speech"
+        st.status = "running"
+        st.speech_order = [1, 2, 3, 4, 5, 6]
+        for p, role in zip(st.players, ("villager", "wolf", "wolf", "seer", "witch", "villager")):
+            p.role = role
+        st.players[0].controller_type = "human"
+        await engine._emit(engine._open_window("speech", [1], 45))
+        assert 40 < engine.build_view(1)["game"]["deadline"] <= 45
+        st.deadline = time.monotonic() + 17
+    await engine.pause()
+    paused = engine.build_view(1)
+    assert 15 < paused["game"]["deadline"] <= 17
+    assert paused["legal_actions"] == []
+    await engine.set_speed(3)
+    assert st.ai_delay_until <= time.monotonic()
+    assert engine.build_view(1)["game"]["deadline"] == paused["game"]["deadline"]
+    with patch.object(GameEngine, "start_loop", new=AsyncMock()):
+        restored = await GameEngine.recover()
+        assert restored.state.status == "paused" and restored.state.speed == 3
+        assert restored.state.paused_remaining == st.paused_remaining
+        await engine.resume()
+    assert hub.broadcast_view.await_count == 4
+    assert 14 < engine.build_view(1)["game"]["deadline"] <= 17
+    st.deadline = time.monotonic() - 1
+    await engine.start_loop()
+    try:
+        async with asyncio.timeout(3):
+            while st.acting_seats == [1]:
+                await asyncio.sleep(0.02)
+        assert st.speeches[1]["skipped"]
+        assert st.acting_seats == [2] and st.deadline > time.monotonic()
+    finally:
+        await engine.stop_loop()
+
+
+async def test_night_visibility_for_seats_spectators_and_legacy_sync():
+    from app.services.hub import Hub
+
+    hub = Hub()
+    engine = make_engine_with_state(phase="night", night=1, night_step="wolf_kill",
+                                    window_kind="wolf_kill", acting_seats=[1, 2])
+    hub.engine = engine
+    engine.host_id = 42
+    st = engine.state
+    st.players = _seats(6)
+    st.players[0].role = st.players[1].role = "wolf"
+    st.players[2].role = "seer"
+    st.wolf_chat = [{"seat": 1, "text": "私聊内容"}]
+    assert engine.build_view(1)["game"]["acting_seats"] == [1, 2]
+    assert engine.build_view(3)["legal_targets"] == []
+    assert engine.build_view(3, viewer_is_admin=True)["players"][0]["role"] is None
+    assert engine.build_view(3)["game"]["acting_seats"] == []
+    assert engine.build_view(None, viewer_id=42)["game"]["is_host"]
+    assert engine._state_payload() == {"phase": "night", "night": 1, "day": 0}
+    skip = engine._handle_command("pass", {}, 1)[0]
+    assert skip["visible_to"] == [1, 2]
+    legacy = engine._make_event("phase_change", None, st.to_dict())
+    legacy["seq"], skip["seq"] = 1, 2
+    engine.events = [legacy, skip]
+    conn = Connection(None, 77, None)
+    conn.send = _fake_send(conn)
+    hub.conns.add(conn)
+    await hub.broadcast_event(legacy)
+    await hub.broadcast_event(skip)
+    await hub.send_sync(conn, 0)
+    event, sync, view = conn.received
+    assert event["event"]["payload"] == engine._state_payload()
+    assert sync["events"] == [event["event"]]
+    assert view["view"]["game"]["acting_seats"] == []
+    assert "私聊内容" not in str(conn.received)
+
+
+def test_night_result_is_announced_once_after_election():
+    engine = make_engine_with_state(phase="night", night=1, wolf_kill_target=3)
+    st = engine.state
+    st.board_size = 9
+    st.players = _seats(9)
+    st.players[2].role = "hunter"
+    st.witch_poison_target = 3
+    events = engine._resolve_night([])
+    for event in events:
+        engine._apply_event(st, event)
+    assert st.phase == "sheriff_election" and st.player(3).alive
+    assert st.pending_hunter is None
+    assert next(e for e in events if e["type"] == "night_deaths")["visible_to"] == []
+    st.candidates = [3]
+    for event in engine._transition_election([]):
+        engine._apply_event(st, event)
+    assert not st.player(3).alive and st.pending_transfer == 3
+    assert st.night_deaths == [{"seat": 3, "mode": "poison"}]
+
+
+def test_hunter_can_choose_target_after_death():
+    engine = make_engine_with_state(phase="hunter_shot", window_kind="hunter_shot",
+                                    pending_hunter=2, acting_seats=[2])
+    st = engine.state
+    st.players = _seats(6)
+    st.players[1].role = "hunter"
+    st.players[1].alive = False
+    view = engine.build_view(2)
+    assert view["legal_actions"][0]["skill"] == "hunter_shot"
+    assert len(view["legal_targets"]) == 5
+    assert engine.build_view(1)["legal_targets"] == []
+
+
+def test_night_hunter_shoots_sheriff_then_returns_to_day():
+    engine = make_engine_with_state(phase="night", night=1, wolf_kill_target=1, sheriff_seat=2)
+    st = engine.state
+    st.players = _seats(6)
+    st.players[0].role = "hunter"
+    for event in engine._resolve_night([]):
+        engine._apply_event(st, event)
+    engine._transition()
+    assert st.phase == "hunter_shot"
+    engine._apply_event(st, engine._make_event("hunter_shot", 1, {"target": 2}))
+    engine._transition()
+    assert st.phase == "sheriff_transfer" and st.pending_transfer == 2
+    engine._apply_event(st, engine._make_event("sheriff_transfer", 2, {"target": 3}))
+    engine._transition()
+    assert st.phase == "day_speech" and st.speech_order[0] == 3
+
+
+async def test_election_explosion_preserves_first_night_result():
+    engine = await make_game(9)
+    st = engine.state
+    st.phase, st.status, st.night = "night", "running", 1
+    for player, role in zip(st.players, ("wolf", "wolf", "wolf", "seer", "witch", "hunter",
+                                        "villager", "villager", "villager")):
+        player.role = role
+    st.wolf_kill_target = 7
+    async with engine.lock:
+        await engine._emit(engine._resolve_night([]))
+        st.election_stage = "speak"
+        await engine._emit(engine._open_window("election_speak", [1], 45))
+        await engine._apply_command("wolf_explode", {}, 1, None)
+    assert st.night == 2 and st.phase == "night" and st.window_kind == "wolf_chat"
+    assert not st.player(7).alive and not st.player(1).alive
+    assert len([e for e in engine.events if e["type"] == "night_result"]) == 1

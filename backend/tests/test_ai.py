@@ -330,3 +330,55 @@ async def test_connection_rejects_empty_model_response():
 
     assert result["ok"] is False
     assert "空" in result["message"]
+
+
+def test_sensenova_disables_thinking_only_for_official_model():
+    from app.ai.adapters import _openai_body
+
+    def body(host, model):
+        cfg = ModelConfig(base_url=host, model_name=model)
+        return _openai_body(cfg, "system", "user", 0.5, 128)
+
+    model = "sensenova-6.8-flash-lite"
+    host = "https://token.sensenova.cn/v1"
+    assert body(host, model)["thinking"] == {"type": "disabled"}
+    assert "thinking" not in body("https://example.com", model)
+    assert "thinking" not in body(host, "other-model")
+
+
+def test_history_keeps_public_pk_and_older_votes_but_filters_private_events():
+    engine = _speech_engine()
+    engine.state.day = engine.state.night = 1
+    engine.events = [
+        engine._make_event("vote", 2, {"target": 4}),
+        engine._make_event("wolf_chat", 2, {"text": "队内消息"}, visible_to=[2]),
+    ]
+    engine.state.day = engine.state.night = 2
+    engine.events.extend([
+        engine._make_event("sheriff_apply", 1, {}),
+        engine._make_event("election_speech", 2, {"text": "警上观点"}),
+        engine._make_event("lynch_pk_speech", 1, {"text": "回应质疑"}),
+    ])
+    for i, ev in enumerate(engine.events, 1):
+        ev["seq"] = i
+    history = format_history(engine, 1, limit=1)
+    assert "第1天回顾" in history and "2号投票→4号" in history
+    assert "警上观点" in history and "回应质疑" in history
+    assert "队内消息" not in history
+
+
+def test_documented_secret_encrypts_new_keys_and_preserves_legacy(monkeypatch):
+    from app.config import settings
+    from app.security import decrypt_secret, encrypt_secret
+    from cryptography.fernet import InvalidToken
+
+    monkeypatch.setattr(settings, "app_secret_key", "")
+    monkeypatch.setattr(settings, "secret_key", "legacy-test")
+    legacy = encrypt_secret("old")
+    monkeypatch.setattr(settings, "app_secret_key", "documented-test")
+    current = encrypt_secret("new")
+    assert decrypt_secret(legacy) == "old"
+    assert decrypt_secret(current) == "new"
+    monkeypatch.setattr(settings, "app_secret_key", "")
+    with pytest.raises(InvalidToken):
+        decrypt_secret(current)

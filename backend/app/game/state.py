@@ -52,10 +52,11 @@ class GameState:
     end_reason: str | None = None
     speed: int = 1  # 1 | 2 | 3(fast)
 
-    # —— 当前行动窗口（运行时字段，不持久化 deadline/turn_token）——
+    # —— 当前行动窗口（单调时钟时间戳不持久化）——
     window_kind: str | None = None
     acting_seats: list[int] = field(default_factory=list)
     deadline: float = 0.0
+    paused_remaining: float | None = None
     window_duration: float = 0.0
     turn_token: int = 0
     ai_delay_until: float = 0.0
@@ -119,7 +120,7 @@ class GameState:
 
     # —— 持久化相关 ——
     def to_dict(self) -> dict:
-        """序列化（不含运行时 deadline/turn_token/ai_delay_until）。"""
+        """序列化（不含运行时 deadline/ai_delay_until）。"""
         d = {
             "game_id": self.game_id,
             "board_size": self.board_size,
@@ -134,6 +135,7 @@ class GameState:
             "window_kind": self.window_kind,
             "acting_seats": list(self.acting_seats),
             "window_duration": self.window_duration,
+            "paused_remaining": self.paused_remaining,
             "turn_token": self.turn_token,
             "night_step": self.night_step,
             "wolf_votes": dict(self.wolf_votes),

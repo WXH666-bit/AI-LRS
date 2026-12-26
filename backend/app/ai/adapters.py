@@ -2,6 +2,7 @@
 import json
 import time
 from collections.abc import Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -45,9 +46,7 @@ async def call_model_stream(cfg: ModelConfig, api_key: str, system: str, user: s
     return await _stream_openai_compatible(cfg, api_key, system, user, temperature, max_tokens, timeout, on_delta)
 
 
-async def _call_openai_compatible(cfg: ModelConfig, api_key: str, system: str, user: str,
-                                  temperature: float, max_tokens: int, timeout: int) -> tuple[str, dict]:
-    url = f"{_base_url(cfg)}/chat/completions"
+def _openai_body(cfg: ModelConfig, system: str, user: str, temperature: float, max_tokens: int) -> dict:
     body = {
         "model": cfg.model_name,
         "messages": [
@@ -57,21 +56,33 @@ async def _call_openai_compatible(cfg: ModelConfig, api_key: str, system: str, u
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    # 日日新的思考输出与正文共享预算，短回合可能在生成 JSON 前耗尽额度。
+    if urlsplit(cfg.base_url).hostname == "token.sensenova.cn" and cfg.model_name.lower().startswith("sensenova-6."):
+        body["thinking"] = {"type": "disabled"}
+    return body
+
+
+async def _call_openai_compatible(cfg: ModelConfig, api_key: str, system: str, user: str,
+                                  temperature: float, max_tokens: int, timeout: int) -> tuple[str, dict]:
+    url = f"{_base_url(cfg)}/chat/completions"
+    body = _openai_body(cfg, system, user, temperature, max_tokens)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
             # 部分兼容服务不支持 response_format，失败时去掉重试一次
-            body_json = dict(body)
-            body_json["response_format"] = {"type": "json_object"}
-            resp = await client.post(url, headers=headers, json=body_json)
-            if resp.status_code == 400 and "response_format" in body_json:
-                body_json.pop("response_format")
-                resp = await client.post(url, headers=headers, json=body_json)
+            body["response_format"] = {"type": "json_object"}
+            resp = await client.post(url, headers=headers, json=body)
+            if resp.status_code == 400:
+                body.pop("response_format")
+                resp = await client.post(url, headers=headers, json=body)
             if resp.status_code == 429:
                 raise ModelCallError(f"限流 429: {resp.text[:200]}", kind="rate_limit")
             resp.raise_for_status()
             data = resp.json()
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            content = choice["message"].get("content")
+            if not content and choice.get("finish_reason") == "length":
+                raise ModelCallError("模型在生成正文前已耗尽输出额度", kind="length")
             usage = data.get("usage") or {}
             return content or "", {
                 "prompt_tokens": usage.get("prompt_tokens", 0),
@@ -91,16 +102,8 @@ async def _stream_openai_compatible(cfg: ModelConfig, api_key: str, system: str,
                                     temperature: float, max_tokens: int, timeout: int,
                                     on_delta: StreamCallback) -> tuple[str, dict]:
     url = f"{_base_url(cfg)}/chat/completions"
-    body = {
-        "model": cfg.model_name,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": True,
-    }
+    body = _openai_body(cfg, system, user, temperature, max_tokens)
+    body["stream"] = True
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     content: list[str] = []
     usage: dict = {}
@@ -109,6 +112,8 @@ async def _stream_openai_compatible(cfg: ModelConfig, api_key: str, system: str,
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code == 429:
                     raise ModelCallError(f"限流 429: {await resp.aread()}", kind="rate_limit")
+                if resp.is_error:
+                    await resp.aread()
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
@@ -207,6 +212,8 @@ async def _stream_anthropic(cfg: ModelConfig, api_key: str, system: str, user: s
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code == 429:
                     raise ModelCallError(f"限流 429: {await resp.aread()}", kind="rate_limit")
+                if resp.is_error:
+                    await resp.aread()
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():
                     if line.startswith("event:"):
@@ -279,8 +286,8 @@ async def test_connection(cfg: ModelConfig, api_key: str) -> dict:
         content, usage = await call_model(
             cfg, api_key,
             system="你是连接测试助手。",
-            user="请只回复：连接成功",
-            temperature=0, max_tokens=16)
+            user='请只返回 JSON 对象 {"status":"ok"}',
+            temperature=0, max_tokens=128)
         latency = int((time.monotonic() - start) * 1000)
         if not content.strip():
             return {"ok": False, "latency_ms": latency, "message": "连接成功但模型响应为空"}

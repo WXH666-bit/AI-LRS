@@ -171,3 +171,47 @@ async def test_persona_crud(client):
     assert r.json()["persona"]["name"] == "保守狼"
     r = await client.delete(f"/admin/ai-personas/{pid}")
     assert r.status_code == 200
+
+
+async def test_host_controls_lobby_and_replay_visibility(client):
+    from app.database import SessionLocal
+    from app.models import ModelCallLog
+
+    await _login(client, "admin", "admin123")
+    model = (await client.post("/admin/model-configs", json={
+        "display_name": "model", "protocol": "openai_compatible", "model_name": "test",
+        "base_url": "https://test.local/v1", "api_key": "test-key",
+    })).json()["model"]
+    gid = (await client.post("/game/current", json={"board_size": 6})).json()["game_id"]
+    root = "/game/current"
+    seats = (await client.get(root)).json()["players"]
+    assert [p["seat"] for p in seats if p["controller_type"] == "empty"] == list(range(1, 7))
+    assert (await client.post(root + "/ai-seats", json={
+        "seat_number": 4, "action": "add", "model_config_id": model["id"]
+    })).is_success
+    assert (await client.post(root + "/join", json={})).is_success
+    assert (await client.post(root + "/ready", json={"ready": True})).is_success
+    assert (await client.post(root + "/ai-fill", json={})).is_success
+    with patch.object(GameEngine, "start_loop", new=AsyncMock()):
+        assert (await client.post(root + "/start")).is_success
+        await _register(client, "viewer")
+        await _login(client, "viewer")
+        for suffix in ("", "/replay"):
+            assert (await client.get(f"/games/{gid}{suffix}")).status_code == 403
+        for path, body in [("pause", {}), ("resume", {}), ("speed", {"speed": 3})]:
+            response = await client.post(f"{root}/{path}", json=body)
+            assert "房主" in response.json()["detail"]
+        await _login(client, "admin", "admin123")
+        assert (await client.post(root + "/pause")).is_success
+        assert (await client.post(root + "/speed", json={"speed": 2})).is_success
+        assert (await client.post(root + "/resume")).is_success
+        assert (await client.post(root + "/force-end")).is_success
+    async with SessionLocal() as db:
+        for status, duration in [("ok", 100), ("timeout", 300)]:
+            db.add(ModelCallLog(game_id=gid, model_name="test", status=status, duration_ms=duration))
+        await db.commit()
+    await _login(client, "viewer")
+    assert (await client.get(f"/games/{gid}")).is_success
+    replay = (await client.get(f"/games/{gid}/replay")).json()
+    assert len(replay["roles"]) == 6
+    assert replay["model_stats"] == [{"model": "test", "turns": 2, "parsed": 1, "avg_ms": 200}]

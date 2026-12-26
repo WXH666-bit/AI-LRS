@@ -52,7 +52,10 @@ class GameManager:
         st = GameState(game_id=game_id, board_size=board_size)
         for seat in range(1, board_size + 1):
             st.players.append(PlayerState(seat_number=seat, controller_type="empty"))
+        # 旧对局的连接仍可能停留在结算页面，不复用旧座位的订阅。
+        self.hub = Hub()
         engine = GameEngine(state=st, hub=self.hub)
+        engine.host_id = user.id
         engine._ai = self.ai
         self.engine = engine
         self.hub.engine = engine
@@ -80,17 +83,17 @@ class GameManager:
 
     async def pause(self, user) -> None:
         engine = self._running_engine()
-        self._check_host(engine, user)
+        await self._check_host(engine, user)
         await engine.pause()
 
     async def resume(self, user) -> None:
         engine = self._running_engine()
-        self._check_host(engine, user)
+        await self._check_host(engine, user)
         await engine.resume()
 
     async def speed(self, user, speed: int) -> None:
         engine = self._running_engine()
-        self._check_host(engine, user)
+        await self._check_host(engine, user)
         await engine.set_speed(speed)
 
     def _running_engine(self) -> GameEngine:
@@ -103,11 +106,6 @@ class GameManager:
             row = await db.get(Game, engine.state.game_id)
             if row is None or row.created_by != user.id:
                 raise GameError("只有房主可以执行此操作")
-
-    @staticmethod
-    def _check_all_ai(engine: GameEngine) -> None:
-        if not engine.state.all_ai():
-            raise GameError("仅全AI对局支持暂停与调速")
 
 
 manager = GameManager()

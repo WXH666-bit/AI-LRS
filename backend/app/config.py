@@ -15,7 +15,8 @@ class Settings(BaseSettings):
     database_url: str = f"sqlite+aiosqlite:///{(DATA_DIR / 'werewolf.db').as_posix()}"
 
     # 应用主加密密钥（Fernet 派生），用于加密模型 API Key
-    secret_key: str = "dev-only-secret-change-me"
+    app_secret_key: str = ""
+    secret_key: str = "dev-only-secret-change-me"  # 兼容旧版 SECRET_KEY
 
     cookie_name: str = "ww_session"
     session_ttl_seconds: int = 7 * 24 * 3600

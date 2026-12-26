@@ -45,7 +45,10 @@ class Hub:
         self.conns.discard(conn)
 
     def _public_event(self, ev: dict) -> dict:
-        return {k: ev[k] for k in ("seq", "type", "actor_seat", "day", "night", "phase", "payload")}
+        data = {k: ev[k] for k in ("seq", "type", "actor_seat", "day", "night", "phase", "payload")}
+        if ev["type"] == "phase_change":
+            data["payload"] = {k: ev["payload"].get(k) for k in ("day", "night", "phase")}
+        return data
 
     async def broadcast_event(self, ev: dict) -> None:
         vis = ev.get("visible_to")
@@ -76,7 +79,7 @@ class Hub:
             return
         for conn in list(self.conns):
             try:
-                view = engine.build_view(conn.seat, viewer_is_admin=conn.is_admin)
+                view = engine.build_view(conn.seat, viewer_is_admin=conn.is_admin, viewer_id=conn.user_id)
                 await conn.send({"type": "view", "view": view})
             except Exception:
                 logger.info("drop dead connection user=%s", conn.user_id)
@@ -95,5 +98,5 @@ class Hub:
                 continue
             missing.append(self._public_event(ev))
         await conn.send({"type": "sync_events", "events": missing})
-        view = engine.build_view(conn.seat, viewer_is_admin=conn.is_admin)
+        view = engine.build_view(conn.seat, viewer_is_admin=conn.is_admin, viewer_id=conn.user_id)
         await conn.send({"type": "view", "view": view})

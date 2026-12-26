@@ -89,7 +89,11 @@ class AIOrchestrator:
                     await engine.commit_ai(seat, token, None)
                     return
                 api_key = decrypt_secret(cfg.encrypted_api_key)
-                system, user = build_prompts(engine, seat, request, persona)
+                async with engine.lock:
+                    if engine.state.status != "running" or engine.state.turn_token != token:
+                        engine._ai_inflight.discard(seat)
+                        return
+                    system, user = build_prompts(engine, seat, request, persona)
 
                 window_kind = request.get("window_kind") or ""
                 stream_field = (

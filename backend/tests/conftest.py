@@ -2,9 +2,11 @@
 import os
 import tempfile
 
-_TMPDIR = tempfile.mkdtemp(prefix="ww_test_")
-os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///" + os.path.join(_TMPDIR, "test.db").replace("\\", "/")
+_TMPDIR = tempfile.TemporaryDirectory(prefix="ww_test_")
+os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///" + os.path.join(_TMPDIR.name, "test.db").replace("\\", "/")
 os.environ["APP_SECRET_KEY"] = "test-secret-key-0000"
+os.environ["ADMIN_USERNAME"] = "admin"
+os.environ["ADMIN_PASSWORD"] = "admin123"
 os.environ["HUMAN_ACTION_TIMEOUT"] = "45"
 
 import asyncio  # noqa: E402
@@ -31,3 +33,10 @@ async def fresh_db():
     if manager.engine is not None:
         await manager.engine.stop_loop()
     manager.engine = None
+
+
+@pytest_asyncio.fixture(scope="session", autouse=True)
+async def dispose_test_database():
+    yield
+    await db_engine.dispose()
+    _TMPDIR.cleanup()

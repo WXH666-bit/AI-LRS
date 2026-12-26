@@ -1,11 +1,11 @@
 """对局 REST API。"""
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
 from ..database import SessionLocal
 from ..game.constants import role_setup_for
 from ..game.engine import GameError
-from ..models import Game, GameEvent, GamePlayer, User
+from ..models import Game, GameEvent, GamePlayer, ModelCallLog, User
 from ..schemas import AIFillIn, AISeatIn, CreateGameIn, JoinIn, ReadyIn, SpeedIn
 from .deps import require_admin, require_user
 from ..services.game_manager import manager
@@ -38,11 +38,9 @@ async def _game_summary(user: User | None):
     if engine is not None and engine.state.game_id == row.id:
         st = engine.state
         for p in st.players:
-            if p.controller_type == "empty":
-                continue
             players.append({
                 "seat": p.seat_number,
-                "name": st.display_name(p.seat_number),
+                "name": "空位" if p.controller_type == "empty" else st.display_name(p.seat_number),
                 "controller_type": p.controller_type,
                 "user_id": p.user_id,
                 "alive": p.alive,
@@ -51,6 +49,7 @@ async def _game_summary(user: User | None):
                 "role": p.role if st.roles_revealed else None,
                 "persona_name": p.persona_name,
                 "model_config_id": p.model_config_id,
+                "persona_id": p.persona_id,
             })
         if user_id is not None:
             for p in st.players:
@@ -223,6 +222,8 @@ async def game_detail(game_id: int, user: User = Depends(require_user)):
         row = await db.get(Game, game_id)
         if row is None:
             raise HTTPException(status_code=404, detail="对局不存在")
+        if row.status != "ended":
+            raise HTTPException(status_code=403, detail="对局结束后才能查看完整信息")
         players = (await db.execute(
             select(GamePlayer).where(GamePlayer.game_id == game_id)
             .order_by(GamePlayer.seat_number))).scalars().all()
@@ -248,14 +249,25 @@ async def replay(game_id: int, user: User = Depends(require_user)):
         row = await db.get(Game, game_id)
         if row is None:
             raise HTTPException(status_code=404, detail="对局不存在")
+        if row.status != "ended":
+            raise HTTPException(status_code=403, detail="对局结束后才能查看完整信息")
         events = (await db.execute(
             select(GameEvent).where(GameEvent.game_id == game_id)
             .order_by(GameEvent.sequence_number))).scalars().all()
         players = (await db.execute(
             select(GamePlayer).where(GamePlayer.game_id == game_id)
             .order_by(GamePlayer.seat_number))).scalars().all()
+        log = ModelCallLog
+        stats = (await db.execute(
+            select(log.model_name, func.count().label("turns"),
+                   func.sum(case((log.status == "ok", 1), else_=0)).label("parsed"),
+                   func.avg(log.duration_ms).label("avg_ms"))
+            .where(log.game_id == game_id)
+            .group_by(log.model_name).order_by(log.model_name))).all()
     return {
         "game": _game_meta(row, user.id),
+        "model_stats": [{"model": item.model_name, "turns": item.turns,
+                         "parsed": item.parsed, "avg_ms": round(item.avg_ms)} for item in stats],
         "role_setup": role_setup_for(row.board_size),
         "roles": {p.seat_number: p.role for p in players if p.role},
         "events": [{
@@ -265,7 +277,8 @@ async def replay(game_id: int, user: User = Depends(require_user)):
             "day": e.day,
             "night": e.night,
             "phase": e.phase,
-            "payload": e.payload,
+            "payload": ({k: e.payload.get(k) for k in ("day", "night", "phase")}
+                        if e.type == "phase_change" else e.payload),
             "visible_to": e.visible_to,
         } for e in events],
     }

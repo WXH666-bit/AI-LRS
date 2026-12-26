@@ -34,6 +34,9 @@ logger = logging.getLogger("game.engine")
 # 允许自爆的阶段
 EXPLODE_PHASES = {"day_speech", "sheriff_election", "lynch_pk_speech"}
 
+# 每组 AI 行动前给观众留出的阅读时间，快进不额外等待。
+AI_DELAYS = {1: 1.6, 2: 0.8, 3: 0.0}
+
 # 发言类窗口：window_kind -> 事件类型
 SPEECH_WINDOWS = {
     "speech": "speech",
@@ -66,6 +69,7 @@ class GameEngine:
         self.lock = asyncio.Lock()
         self.state = state
         self.hub = hub
+        self.host_id: int | None = None
         self.events: list[dict] = []
         self._ai_inflight: set[int] = set()
         self._loop_task: asyncio.Task | None = None
@@ -93,17 +97,16 @@ class GameEngine:
     async def _loop(self) -> None:
         while not self._closed:
             try:
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.2)
                 async with self.lock:
                     st = self.state
                     if st is None or st.status != "running":
                         continue
-                    if st.ai_delay_until and time.monotonic() < st.ai_delay_until:
-                        continue
                     now = time.monotonic()
                     if st.window_kind and st.deadline and now >= st.deadline:
                         await self._force_timeout()
-                    await self._tick()
+                    else:
+                        await self._tick()
                     self._launch_ai()
             except asyncio.CancelledError:
                 raise
@@ -127,26 +130,19 @@ class GameEngine:
         }
 
     async def _emit(self, events: list[dict], client_cmd: dict | None = None) -> None:
-        """分配序号 → 应用到状态 → 持久化 → 广播。必须持有 self.lock。
-
-        注意：phase_change 事件携带生成批次前的状态快照，应用后会重建状态，
-        因此必须重放同批次中位于它之前的事件（如死亡、选举结果），
-        避免这些事件的状态效果被快照抹掉。
-        """
+        """阶段推进已更新内存状态，公开事件只记录阶段名称，完整状态写入快照。"""
         st = self.state
-        batch: list[dict] = []
         for ev in events:
             ev["seq"] = st.next_seq
             ev["ts"] = time.time()
             st.next_seq += 1
             st.last_seq = ev["seq"]
             self.events.append(ev)
-            batch.append(ev)
             self._apply_event(st, ev)
             if ev["type"] == "phase_change":
-                st = self.state
-                for prev in batch[:-1]:
-                    self._apply_event(st, prev)
+                self._snapshot_required = True
+            if ev["type"] in ("night_result", "hunter_shot", "lynch_result", "wolf_explode"):
+                self._players_dirty = True
         await self._persist(events, client_cmd)
         if self.hub:
             for ev in events:
@@ -169,6 +165,7 @@ class GameEngine:
                 visible_to = [seat]
             update = {
                 "stream_id": stream_id,
+                "turn_token": token,
                 "actor_seat": seat,
                 "window_kind": st.window_kind,
                 "text": text,
@@ -179,9 +176,9 @@ class GameEngine:
         return True
 
     def _apply_event(self, st: GameState, ev: dict) -> None:
-        """把事件应用到状态。phase_change 携带完整状态，直接重建。"""
+        """兼容早期将完整状态放在阶段事件中的对局。"""
         etype, payload = ev["type"], ev["payload"]
-        if etype == "phase_change":
+        if etype == "phase_change" and "players" in payload:
             # phase_change 载荷中的序号是生成批次前的旧值，必须保留运行中的序号
             old_next, old_last = st.next_seq, st.last_seq
             self.state = GameState.from_dict(payload)
@@ -246,18 +243,23 @@ class GameEngine:
             st.witch_acted = True
         elif etype == "night_deaths":
             st.night_deaths = [dict(d) for d in payload["deaths"]]
+        elif etype == "night_result":
             for d in payload["deaths"]:
+                if d["seat"] == st.sheriff_seat:
+                    st.pending_transfer = st.sheriff_seat
+                    st.after_transfer = "day_speech"
                 dp = st.player(d["seat"])
                 if dp:
                     dp.alive = False
-        elif etype == "night_result":
-            pass  # 公告事件，死亡已由 night_deaths 应用
         elif etype == "hunter_shot":
             st.hunter_shot_acted = True
+            st.pending_hunter = None
             if payload.get("target"):
                 tp = st.player(payload["target"])
                 if tp:
                     tp.alive = False
+                    if tp.seat_number == st.sheriff_seat:
+                        st.pending_transfer = tp.seat_number
         elif etype == "lynch_result":
             st.lynch_result_seat = payload.get("seat")
             if payload.get("seat"):
@@ -283,9 +285,11 @@ class GameEngine:
         elif etype == "sheriff_transfer":
             st.sheriff_seat = payload.get("target")
             st.transfer_acted = True
+            st.pending_transfer = None
         elif etype == "sheriff_destroy":
             st.sheriff_seat = None
             st.transfer_acted = True
+            st.pending_transfer = None
         elif etype == "seat_control":
             if p:
                 p.controller_type = payload["controller_type"]
@@ -296,6 +300,8 @@ class GameEngine:
             st.winner = payload.get("winner")
             st.end_reason = payload.get("reason")
             st.roles_revealed = True
+            st.deadline = 0.0
+            st.paused_remaining = None
 
     # ============================================================ 持久化
     async def _persist(self, events: list[dict], client_cmd: dict | None) -> None:
@@ -349,7 +355,7 @@ class GameEngine:
                     from datetime import datetime
                     row.ended_at = datetime.utcnow()
             if st.status == "ended":
-                exists = await db.get(GameResult, st.game_id)
+                exists = await db.scalar(select(GameResult).where(GameResult.game_id == st.game_id))
                 if not exists:
                     db.add(GameResult(game_id=st.game_id, winner=st.winner or "",
                                       summary={"reason": st.end_reason or ""}))
@@ -379,12 +385,13 @@ class GameEngine:
         st.deadline = time.monotonic() + duration
         st.window_duration = duration
         st.turn_token += 1
-        st.ai_delay_until = 0.0
+        st.ai_delay_until = time.monotonic() + AI_DELAYS[st.speed]
         self._restore_trustees(seats)
         return [self._make_event("phase_change", None, self._state_payload())]
 
     def _state_payload(self) -> dict:
-        return self.state.to_dict()
+        st = self.state
+        return {"phase": st.phase, "day": st.day, "night": st.night}
 
     def _restore_trustees(self, seats: list[int]) -> None:
         """重连的真人玩家在下一可操作阶段取回控制权。"""
@@ -461,25 +468,28 @@ class GameEngine:
     async def _tick(self) -> None:
         """推进状态机：胜负判定 → 自爆结算 → 打开下一窗口或阶段转移。持有 self.lock。"""
         st = self.state
-        if st.status != "running":
-            return
-        if st.window_kind and not self._window_complete():
-            winner = self._check_win()
-            if winner:
-                await self._emit([self._game_over_event(winner)])
-            elif st.exploded_seat:
-                await self._emit(self._start_night([]))
-            return
-        while True:
-            if st.status != "running":
-                return
+        while st.status == "running":
             winner = self._check_win()
             if winner:
                 await self._emit([self._game_over_event(winner)])
                 return
             if st.exploded_seat:
-                await self._emit(self._start_night([]))
+                # 警上自爆也需公布首夜结果，避免切夜时丢失已结算的死讯。
+                if st.phase == "sheriff_election":
+                    events = []
+                    st.election_done = True
+                    self._enter_night_result(events)
+                    st.window_kind, st.acting_seats = None, []
+                    st.deadline = 0.0
+                    st.exploded_seat = None
+                    st.after_transfer = "night"
+                    events.append(self._make_event("phase_change", None, self._state_payload()))
+                    await self._emit(events)
+                else:
+                    await self._emit(self._start_night([]))
                 continue
+            if st.window_kind and not self._window_complete():
+                return
             kind, seats, duration = self._next_window()
             if kind:
                 await self._emit(self._open_window(kind, seats, duration))
@@ -614,7 +624,9 @@ class GameEngine:
     def _transition(self) -> list[dict]:
         st = self.state
         events: list[dict] = []
-        self._snapshot_required = True
+        st.window_kind = None
+        st.acting_seats = []
+        st.deadline = 0.0
 
         if st.phase == "night":
             return self._transition_night(events)
@@ -631,7 +643,7 @@ class GameEngine:
                 st.phase = "sheriff_transfer"
                 events.append(self._make_event("phase_change", None, self._state_payload()))
                 return events
-            return self._start_day(events)
+            return self._after_shot_or_lastwords(events)
         if st.phase == "day_speech":
             st.lynch_votes = {}
             st.lynch_pk = []
@@ -662,16 +674,17 @@ class GameEngine:
         if st.phase == "last_words":
             lynched = st.pending_last_words
             lynch_player = st.player(lynched) if lynched else None
+            st.after_transfer = "night"
+            if st.sheriff_seat == lynched:
+                st.pending_transfer = lynched
             if lynch_player and lynch_player.role == "hunter":
                 st.pending_hunter = lynched
                 st.hunter_shot_acted = False
                 st.phase = "hunter_shot"
                 events.append(self._make_event("phase_change", None, self._state_payload()))
                 return events
-            if st.sheriff_seat == lynched:
-                st.pending_transfer = lynched
+            if st.pending_transfer:
                 st.transfer_acted = False
-                st.after_transfer = "night"
                 st.phase = "sheriff_transfer"
                 events.append(self._make_event("phase_change", None, self._state_payload()))
                 return events
@@ -761,18 +774,18 @@ class GameEngine:
             if not protected:
                 deaths.append({"seat": victim, "mode": "wolf"})
         if st.witch_poison_target:
+            deaths = [d for d in deaths if d["seat"] != st.witch_poison_target]
             deaths.append({"seat": st.witch_poison_target, "mode": "poison"})
 
-        events.append(self._make_event("night_deaths", None, {"deaths": deaths}))
+        # 首夜警长竞选期间尚未公布死讯，等 night_result 再更新存活状态。
+        st.night_deaths = deaths
+        events.append(self._make_event("night_deaths", None, {"deaths": deaths}, visible_to=[]))
 
         # 猎人被狼刀可在公布时开枪；被毒杀不能开枪
         for d in deaths:
             dp = st.player(d["seat"])
             if dp and dp.role == "hunter" and d["mode"] == "wolf":
                 st.pending_hunter = d["seat"]
-        if st.sheriff_seat and any(d["seat"] == st.sheriff_seat for d in deaths):
-            st.pending_transfer = st.sheriff_seat
-            st.after_transfer = "day_speech"
 
         if st.night == 1 and st.board_size in SHERIFF_BOARDS and not st.election_done:
             st.phase = "sheriff_election"
@@ -789,6 +802,7 @@ class GameEngine:
         """进入 night_result 阶段并发布夜间死亡公告。"""
         st = self.state
         st.phase = "night_result"
+        st.after_transfer = "day_speech"
         events.append(self._make_event("night_result", None, {
             "deaths": [dict(d) for d in st.night_deaths],
             "peaceful": not st.night_deaths,
@@ -943,6 +957,9 @@ class GameEngine:
 
     def _start_night(self, events: list[dict]) -> list[dict]:
         st = self.state
+        st.window_kind = None
+        st.acting_seats = []
+        st.deadline = 0.0
         st.night += 1
         st.night_step = "wolf_chat"
         st.wolf_votes = {}
@@ -1012,9 +1029,9 @@ class GameEngine:
             return
         ai_pending = [s for s in pending_seats
                       if st.player(s) and st.player(s).controller_type in ("ai", "trustee")]
-        if ai_pending and all(s in self._ai_inflight for s in ai_pending):
-            st.deadline = time.monotonic() + 10  # AI 调用在途，延长等待
-            return
+        if any(s in self._ai_inflight for s in ai_pending):
+            # 只给在途模型续时，同窗口的真人仍须按原截止时间结算。
+            st.deadline = time.monotonic() + 10
         events: list[dict] = []
         for seat in pending_seats:
             p = st.player(seat)
@@ -1036,7 +1053,9 @@ class GameEngine:
             if p.consecutive_timeouts >= 2:
                 p.controller_type = "trustee"
                 self._players_dirty = True
-                events.append(self._make_event("seat_control", seat, {"controller_type": "trustee"}))
+                events.append(self._make_event(
+                    "seat_control", seat, {"controller_type": "trustee"},
+                    visible_to=[seat] if st.phase == "night" else None))
             _etype, _payload = self._skip_event_for(seat)
             events.append(self._make_event(
                 _etype, seat, _payload, visible_to=self._skip_event_visibility(seat)))
@@ -1074,7 +1093,7 @@ class GameEngine:
 
     def _skip_event_visibility(self, seat: int) -> list[int] | None:
         """返回超时/弃权事件的可见范围。夜间查验和用药决定属于个人信息。"""
-        if self.state.window_kind == "wolf_chat":
+        if self.state.window_kind in ("wolf_chat", "wolf_kill"):
             return self.state.alive_wolves()
         if self.state.window_kind == "night_skill":
             player = self.state.player(seat)
@@ -1087,7 +1106,8 @@ class GameEngine:
     # ============================================================ AI 启动
     def _launch_ai(self) -> None:
         st = self.state
-        if self._ai is None or not st.acting_seats:
+        if (self._ai is None or st.status != "running" or not st.acting_seats
+                or time.monotonic() < st.ai_delay_until):
             return
         for seat in self._pending_window_seats():
             p = st.player(seat)
@@ -1152,6 +1172,8 @@ class GameEngine:
                     return  # 幂等：重复请求直接忽略
 
         events = self._handle_command(cmd_type, payload, seat)
+        if p.controller_type == "human":
+            p.consecutive_timeouts = 0
         client_cmd = None
         if request_id:
             client_cmd = {
@@ -1397,6 +1419,8 @@ class GameEngine:
         cmds: list[tuple[str, dict]] = []
 
         if kind in SPEECH_WINDOWS:
+            if action == "explode" and st.phase in EXPLODE_PHASES and st.player(seat).role == "wolf":
+                return [("wolf_explode", {})]
             if action in ("speak", "speech") and text:
                 return [("speak", {"text": text[:600]})]
             if action in ("pass", "skip"):
@@ -1440,7 +1464,7 @@ class GameEngine:
                     return [("use_skill", {"skill": "witch_save", "target": target})]
                 if action == "poison" and isinstance(target, int) and target > 0:
                     return [("use_skill", {"skill": "witch_poison", "target": target})]
-                return [("use_skill", {"skill": "witch_save", "target": None})]
+                return [("pass", {})]
             return [("pass", {})]
         if kind == "hunter_shot":
             if action == "shoot" and isinstance(target, int) and target > 0:
@@ -1480,19 +1504,15 @@ class GameEngine:
     def legal_actions_for(self, seat: int) -> list[dict]:
         st = self.state
         p = st.player(seat)
-        if not p:
+        if not p or st.status != "running" or seat not in self._pending_window_seats():
             return []
-        if not p.alive and st.window_kind not in ("sheriff_transfer", "last_words"):
-            return []
-        if seat not in st.acting_seats:
-            return []
-        if self._seat_window_complete(seat):
+        if not p.alive and st.window_kind not in ("sheriff_transfer", "last_words", "hunter_shot"):
             return []
         kind = st.window_kind or ""
         out: list[dict] = []
         if kind in SPEECH_WINDOWS:
             out.append({"type": "speak", "label": "发言"})
-            if p.role == "wolf":
+            if p.role == "wolf" and st.phase in EXPLODE_PHASES:
                 out.append({"type": "wolf_explode", "label": "自爆"})
             out.append({"type": "pass", "label": "跳过"})
         elif kind in VOTE_WINDOWS:
@@ -1516,7 +1536,7 @@ class GameEngine:
             elif step == "seer":
                 out.append({"type": "use_skill", "skill": "seer_check", "label": "查验目标"})
             elif step == "witch":
-                if not st.witch_save_used and st.witch_victim:
+                if not st.witch_save_used and st.witch_victim and (st.witch_victim != seat or st.night == 1):
                     out.append({"type": "use_skill", "skill": "witch_save", "label": "使用解药"})
                 if not st.witch_poison_used:
                     out.append({"type": "use_skill", "skill": "witch_poison", "label": "使用毒药"})
@@ -1532,9 +1552,9 @@ class GameEngine:
     def legal_targets_for(self, seat: int) -> list[dict]:
         st = self.state
         p = st.player(seat)
-        if not p:
+        if not p or st.status != "running" or seat not in self._pending_window_seats():
             return []
-        if not p.alive and st.window_kind not in ("sheriff_transfer", "last_words"):
+        if not p.alive and st.window_kind not in ("sheriff_transfer", "last_words", "hunter_shot"):
             return []
         kind = st.window_kind or ""
         alive = [s for s in st.alive_seats() if s != seat]
@@ -1572,14 +1592,14 @@ class GameEngine:
         st = self.state
         p = st.player(seat)
         info: dict = {"role": p.role if p else None}
-        if p and p.role == "wolf":
+        if p and p.role == "wolf" and p.alive:
             info["wolves"] = [x.seat_number for x in st.players if x.role == "wolf"]
             info["wolf_chat"] = [dict(c) for c in st.wolf_chat]
             info["wolf_votes"] = dict(st.wolf_votes)
             info["wolf_kill_target"] = st.wolf_kill_target
         if p and p.role == "seer":
             info["checks"] = [dict(c) for c in st.seer_checks]
-        if p and p.role == "witch":
+        if p and p.role == "witch" and p.alive:
             info["save_used"] = st.witch_save_used
             info["poison_used"] = st.witch_poison_used
             info["victim"] = st.witch_victim
@@ -1589,12 +1609,17 @@ class GameEngine:
             info["last_target"] = st.guard_prev_target
             info["current_target"] = st.guard_target
         if p and p.role == "hunter":
-            info["can_shoot"] = st.pending_hunter == seat
+            info["can_shoot"] = st.window_kind == "hunter_shot" and st.pending_hunter == seat
         return info
 
-    def build_view(self, viewer_seat: int | None, viewer_is_admin: bool = False) -> dict:
+    def build_view(self, viewer_seat: int | None, viewer_is_admin: bool = False, viewer_id: int | None = None) -> dict:
         st = self.state
-        can_reveal_roles = st.roles_revealed or viewer_is_admin
+        can_reveal_roles = st.roles_revealed or (viewer_is_admin and viewer_seat is None)
+        pending = self._pending_window_seats() if st.status != "ended" else []
+        if st.phase == "night" and not can_reveal_roles:
+            viewer = st.player(viewer_seat) if viewer_seat is not None else None
+            if not (viewer and viewer.alive and viewer.role == "wolf" and st.window_kind in ("wolf_chat", "wolf_kill")):
+                pending = [seat for seat in pending if seat == viewer_seat]
         players = []
         for p in st.players:
             if p.controller_type == "empty":
@@ -1636,8 +1661,11 @@ class GameEngine:
             "winner": st.winner,
             "end_reason": st.end_reason,
             "speed": st.speed,
-            "acting_seats": self._pending_window_seats(),
-            "deadline": max(0, st.deadline - time.monotonic()) if st.deadline else 0,
+            "acting_seats": pending,
+            "is_host": viewer_id is not None and self.host_id == viewer_id,
+            "turn_token": st.turn_token,
+            "deadline": (st.paused_remaining if st.paused_remaining is not None
+                         else max(0, st.deadline - time.monotonic())),
             "election_stage": st.election_stage,
             "night_step": st.night_step,
             "is_all_ai": st.all_ai(),
@@ -1673,6 +1701,7 @@ class GameEngine:
             target = next((p for p in st.players if p.controller_type == "empty"), None)
             if target is None:
                 raise GameError("座位已满")
+        target.is_host = user_id == self.host_id
         target.controller_type = "human"
         target.user_id = user_id
         target.user_name = user_name
@@ -1690,6 +1719,8 @@ class GameEngine:
             return
         if st.status == "lobby":
             p.controller_type = "empty"
+            p.is_host = False
+            p.ready = False
             p.user_id = None
             p.user_name = None
             p.ready = False
@@ -1741,6 +1772,8 @@ class GameEngine:
             if p.controller_type not in ("ai", "empty"):
                 raise GameError("只能移除AI座位")
             p.controller_type = "empty"
+            p.is_host = False
+            p.ready = False
             p.user_id = None
             p.model_config_id = None
             p.persona_id = None
@@ -1859,34 +1892,45 @@ class GameEngine:
                 "roles": {p.seat_number: p.role for p in st.players if p.role},
             })])
 
+    async def _save_controls(self) -> None:
+        self._snapshot_required = True
+        await self._persist_lobby()
+        if self.hub:
+            await self.hub.broadcast_view()
+
     async def set_speed(self, speed: int) -> None:
         async with self.lock:
-            if speed not in (1, 2, 3):
+            if self.state.status not in ("running", "paused"):
+                raise GameError("对局不在进行中")
+            if speed not in AI_DELAYS:
                 raise GameError("速度只能为 1 / 2 / 3")
-            self.state.speed = speed
-            async with SessionLocal() as db:
-                row = await db.get(Game, self.state.game_id)
-                if row:
-                    row.status = self.state.status
-                await db.commit()
+            st = self.state
+            if st.ai_delay_until > time.monotonic():
+                st.ai_delay_until += AI_DELAYS[speed] - AI_DELAYS[st.speed]
+            st.speed = speed
+            await self._save_controls()
 
     async def pause(self) -> None:
         async with self.lock:
-            if self.state.status != "running":
+            st = self.state
+            if st.status != "running":
                 raise GameError("对局不在进行中")
-            self.state.status = "paused"
-            self._snapshot_required = True
-            await self._persist_lobby()
+            st.paused_remaining = max(0, st.deadline - time.monotonic())
+            st.status = "paused"
+            st.turn_token += 1
+            await self._save_controls()
 
     async def resume(self) -> None:
         async with self.lock:
-            if self.state.status != "paused":
+            st = self.state
+            if st.status != "paused":
                 raise GameError("对局未暂停")
-            self.state.status = "running"
-            if self.state.window_kind:
-                self.state.deadline = time.monotonic() + self.state.window_duration
-            self._snapshot_required = True
-            await self._persist_lobby()
+            st.status = "running"
+            if st.window_kind:
+                remaining = st.paused_remaining if st.paused_remaining is not None else st.window_duration
+                st.deadline = time.monotonic() + remaining
+            st.paused_remaining = None
+            await self._save_controls()
             await self.start_loop()
 
     # ============================================================ 恢复
@@ -1900,15 +1944,15 @@ class GameEngine:
                 return None
             snap = (await db.execute(
                 select(GameSnapshot).where(GameSnapshot.game_id == row.id)
-                .order_by(GameSnapshot.sequence_number.desc()).limit(1))).scalars().first()
+                .order_by(GameSnapshot.sequence_number.desc(), GameSnapshot.id.desc()).limit(1))).scalars().first()
             if snap is None:
                 return None
             st = GameState.from_dict(snap.state)
             engine = cls(state=st, hub=hub)
+            engine.host_id = row.created_by
             events = (await db.execute(
                 select(GameEvent).where(
-                    GameEvent.game_id == row.id,
-                    GameEvent.sequence_number > snap.sequence_number)
+                    GameEvent.game_id == row.id)
                 .order_by(GameEvent.sequence_number))).scalars().all()
             for ev in events:
                 d = {
@@ -1922,7 +1966,14 @@ class GameEngine:
                     "visible_to": ev.visible_to,
                     "ts": 0.0,
                 }
+                # 老版本的部分内部事件没有设置可见范围。
+                if ev.type == "night_deaths":
+                    d["visible_to"] = []
+                if ev.type == "wolf_vote" and d["visible_to"] is None:
+                    d["visible_to"] = [ev.actor_seat]
                 engine.events.append(d)
+                if ev.sequence_number <= snap.sequence_number:
+                    continue
                 engine.state.next_seq = ev.sequence_number + 1
                 engine.state.last_seq = ev.sequence_number
                 engine._apply_event(engine.state, d)
@@ -1931,7 +1982,7 @@ class GameEngine:
                 st.deadline = time.monotonic() + st.window_duration if st.window_kind else 0.0
                 # 回合令牌从历史最大 token 之后继续，避免与已持久化的
                 # ClientCommand（ai:{token}:...）碰撞而被幂等去重吞掉
-                st.turn_token = await cls._next_token(db, st.game_id)
+                st.turn_token = max(st.turn_token + 1, await cls._next_token(db, st.game_id))
                 st.ai_delay_until = 0.0
             if st.status == "running":
                 await engine.start_loop()

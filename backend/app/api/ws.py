@@ -42,17 +42,18 @@ async def ws_game(ws: WebSocket):
         if p.user_id == user.id:
             seat = p.seat_number
             break
-    conn = await manager.hub.connect(ws, user.id, seat, is_admin=user.role == "admin")
+    hub = engine.hub
+    conn = await hub.connect(ws, user.id, seat, is_admin=user.role == "admin")
     try:
         # 初始同步：完整可见事件 + 视图
-        await manager.hub.send_sync(conn, 0)
+        await hub.send_sync(conn, 0)
         while True:
             data = await ws.receive_json()
             msg_type = data.get("type")
             if msg_type == "ping":
                 await conn.send({"type": "pong"})
             elif msg_type == "sync":
-                await manager.hub.send_sync(conn, int(data.get("last_seq") or 0))
+                await hub.send_sync(conn, int(data.get("last_seq") or 0))
             elif msg_type in ("speak", "vote", "use_skill", "wolf_explode", "wolf_chat", "sheriff_action", "pass"):
                 request_id = str(data.get("request_id") or "")
                 if not request_id:
@@ -73,4 +74,4 @@ async def ws_game(ws: WebSocket):
     except Exception:
         logger.exception("ws error")
     finally:
-        manager.hub.disconnect(conn)
+        hub.disconnect(conn)
